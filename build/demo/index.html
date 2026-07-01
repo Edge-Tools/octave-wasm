@@ -1,0 +1,109 @@
+<!DOCTYPE html>
+<!--
+  octave-wasm graphics demo — runs GNU Octave in the browser and renders a
+  plot onto a WebGL canvas via the custom `webgl` graphics toolkit.
+
+  Serve this directory with cross-origin-isolation headers (octave.wasm is a
+  pthread build and needs SharedArrayBuffer):  node demo/serve.mjs
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>octave-wasm — WebGL graphics demo</title>
+<style>
+  body { font: 14px system-ui, sans-serif; margin: 2rem; }
+  #octave-canvas { border: 1px solid #ccc; }
+  #log { white-space: pre-wrap; color: #555; margin-top: 1rem;
+         font-family: ui-monospace, monospace; font-size: 12px; }
+</style>
+</head>
+<body>
+<h1>GNU Octave 11.1.0 → WebAssembly</h1>
+<p>Octave's <code>opengl_renderer</code> drawing a figure straight onto a
+   WebGL canvas.</p>
+
+<!-- The toolkit binds its WebGL context to this id (see
+     octave-patches/webgl-graphics-toolkit.cc). -->
+<canvas id="octave-canvas" width="560" height="420"></canvas>
+
+<div id="log">loading…</div>
+
+<script type="module">
+import Module from '../dist/octave.mjs';
+
+const logEl = document.getElementById ('log');
+const log = (t) => { logEl.textContent += t + '\n'; };
+logEl.textContent = '';
+
+// --- minimal ustar extractor: octave-runtime.tar -> [{name,isDir,data}] -----
+function untar (buf) {
+  const out = [];
+  const td = new TextDecoder ();
+  for (let off = 0; off + 512 <= buf.length; ) {
+    const name = td.decode (buf.subarray (off, off + 100)).replace (/\0.*$/, '');
+    if (! name) break;                                  // two zero blocks = end
+    const size = parseInt (td.decode (buf.subarray (off + 124, off + 136))
+                             .replace (/[^0-7]/g, ''), 8) || 0;
+    const type = String.fromCharCode (buf[off + 156]);
+    const prefix = td.decode (buf.subarray (off + 345, off + 500))
+                     .replace (/\0.*$/, '');
+    const full = prefix ? prefix + '/' + name : name;
+    if (type === '5' || name.endsWith ('/'))
+      out.push ({ name: full.replace (/\/$/, ''), isDir: true });
+    else
+      out.push ({ name: full, isDir: false,
+                  data: buf.subarray (off + 512, off + 512 + size) });
+    off += 512 + Math.ceil (size / 512) * 512;
+  }
+  return out;
+}
+
+const mkdirp = (m, path) => {
+  let cur = '';
+  for (const part of path.split ('/')) {
+    if (! part) continue;
+    cur += '/' + part;
+    try { m.FS.mkdir (cur); } catch { /* exists */ }
+  }
+};
+
+log ('fetching octave.wasm + runtime…');
+const [wasmBinary, tarBuf] = await Promise.all ([
+  fetch ('../dist/octave.wasm').then (r => r.arrayBuffer ()),
+  fetch ('../dist/octave-runtime.tar').then (r => r.arrayBuffer ()),
+]);
+const entries = untar (new Uint8Array (tarBuf));
+log (`runtime: ${entries.length} entries`);
+
+const stdout = [];
+const mod = await Module ({
+  wasmBinary: new Uint8Array (wasmBinary),
+  noInitialRun: true,
+  // The webgl toolkit binds its own context to the #octave-canvas selector,
+  // so emscripten's Module.canvas is not needed.
+  print:    (t) => { stdout.push (t); log (t); },
+  printErr: (t) => log (t),
+  preRun: [(m) => {
+    // Unpack the runtime tree into MEMFS and point OCTAVE_HOME at it.
+    m.FS.mkdir ('/octave');
+    for (const e of entries) {
+      const p = '/octave/' + e.name;
+      if (e.isDir) mkdirp (m, p);
+      else { mkdirp (m, p.slice (0, p.lastIndexOf ('/'))); m.FS.writeFile (p, e.data); }
+    }
+    m.ENV.OCTAVE_HOME = '/octave';
+  }],
+});
+
+log ('running plot…');
+mod.callMain (['--norc', '--quiet', '--eval',
+  'figure ("position", [0 0 560 420]); '
+  + 'x = linspace (0, 2*pi, 100); '
+  + 'plot (x, sin (x), "-", x, cos (x), "--"); '
+  + 'grid on; title ("octave-wasm: sin & cos"); '
+  + 'xlabel ("x"); ylabel ("y"); legend ("sin", "cos"); '
+  + 'drawnow ();']);
+log ('done — the figure above is rendered by Octave’s OpenGL renderer.');
+</script>
+</body>
+</html>

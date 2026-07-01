@@ -1,0 +1,77 @@
+<!DOCTYPE html>
+<!--
+  Headless verification page — runs a numeric Octave script in the browser to
+  confirm octave.wasm executes without spawning a pthread (the interrupt
+  watcher). Driven by test/render-test.mjs-style puppeteer checks.
+-->
+<html lang="en">
+<head><meta charset="utf-8"><title>octave-wasm check</title></head>
+<body>
+<div id="log">loading…</div>
+<script type="module">
+import Module from '../dist/octave.mjs';
+
+const logEl = document.getElementById('log');
+const log = (t) => { logEl.textContent += t + '\n'; };
+logEl.textContent = '';
+
+function untar (buf) {
+  const out = [], dec = new TextDecoder();
+  const NUL = String.fromCharCode(0);
+  const strip = (s) => { const i = s.indexOf(NUL); return i === -1 ? s : s.slice(0, i); };
+  const field = (o, n) => strip(dec.decode(buf.subarray(o, o + n)));
+  let longName = null;
+  for (let off = 0; off + 512 <= buf.length; ) {
+    let name = field(off, 100);
+    if (!name && longName === null) break;
+    const size = parseInt(field(off + 124, 12).replace(/[^0-7]/g, '') || '0', 8);
+    const type = String.fromCharCode(buf[off + 156]);
+    const dataStart = off + 512, next = dataStart + Math.ceil(size / 512) * 512;
+    if (type === 'L') { longName = strip(dec.decode(buf.subarray(dataStart, dataStart + size))); off = next; continue; }
+    if (longName !== null) { name = longName; longName = null; }
+    else { const p = field(off + 345, 155); if (p) name = p + '/' + name; }
+    const clean = name.replace(/\/+$/, '');
+    if (clean) out.push(type === '5'
+      ? { name: clean, isDir: true }
+      : { name: clean, isDir: false, data: buf.subarray(dataStart, dataStart + size) });
+    off = next;
+  }
+  return out;
+}
+const mkdirp = (m, p) => {
+  let cur = '';
+  for (const part of p.split('/')) { if (!part) continue; cur += '/' + part; try { m.FS.mkdir(cur); } catch { /* exists */ } }
+};
+
+try {
+  const [wasmBinary, tarBuf] = await Promise.all([
+    fetch('../dist/octave.wasm').then(r => r.arrayBuffer()),
+    fetch('../dist/octave-runtime.tar').then(r => r.arrayBuffer()),
+  ]);
+  const entries = untar(new Uint8Array(tarBuf));
+  const out = [];
+  const mod = await Module({
+    wasmBinary: new Uint8Array(wasmBinary),
+    noInitialRun: true,
+    print: (t) => out.push(t),
+    printErr: (t) => log('[err] ' + t),
+    preRun: [(m) => {
+      m.FS.mkdir('/octave');
+      for (const e of entries) {
+        const p = '/octave/' + e.name;
+        if (e.isDir) mkdirp(m, p);
+        else { mkdirp(m, p.slice(0, p.lastIndexOf('/'))); m.FS.writeFile(p, e.data); }
+      }
+      m.ENV.OCTAVE_HOME = '/octave';
+    }],
+  });
+  mod.callMain(['--norc', '--quiet', '--eval',
+    'printf ("%d\\n", 6 * 7); A = [2 0; 0 3]; printf ("%g\\n", det (A));']);
+  log('output: ' + out.join(' '));
+  log('CHECK-DONE');
+} catch (e) {
+  log('CHECK-ERROR: ' + e.message);
+}
+</script>
+</body>
+</html>

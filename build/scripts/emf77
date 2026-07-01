@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+#
+# emf77 — a Fortran "compiler" for emscripten.
+#
+# emscripten ships clang but no Fortran front end, and Octave's numerical core
+# is Fortran (hundreds of .f files under liboctave/external/: amos, quadpack,
+# odepack, slatec, fftpack, ...). This wrapper makes the classic f2c translator
+# plus emcc behave, from autoconf's and automake's point of view, like a single
+# Fortran compiler:
+#
+#   .f source --[ f2c ]--> C --[ emcc ]--> wasm object / module
+#
+# f2c itself runs natively on the build host (it only rewrites text); only the
+# generated C is cross-compiled. The translated C #include "f2c.h" and link
+# against libf2c — both supplied by the CLAPACK build into $F2C_PREFIX.
+#
+# It handles the two shapes autoconf/automake invoke a Fortran compiler in:
+#   compile:  emf77 [flags] -c foo.f -o foo.o
+#   link:     emf77 [flags] a.o b.o -o prog        (libf2c appended)
+#
+set -euo pipefail
+
+F2C_PREFIX="${F2C_PREFIX:-/opt}"
+F2C_INCLUDE="${F2C_PREFIX}/include"
+F2C_LIBDIR="${F2C_PREFIX}/lib"
+
+emcc_args=()        # everything that is not a Fortran source: flags, .o, -l...
+fortran_srcs=()     # .f / .F sources to translate
+out=""
+compile_only=0
+
+args=("$@")
+i=0
+while [ $i -lt ${#args[@]} ]; do
+  a="${args[$i]}"
+  case "$a" in
+    -c)            compile_only=1; emcc_args+=("-c") ;;
+    -o)            i=$((i+1)); out="${args[$i]}" ;;
+    -o*)           out="${a#-o}" ;;
+    *.f|*.F|*.f77|*.for|*.FOR)
+                   fortran_srcs+=("$a") ;;
+    *)             emcc_args+=("$a") ;;
+  esac
+  i=$((i+1))
+done
+
+# Translate each Fortran source to C in a private temp dir (parallel make jobs
+# share basenames across directories — keep them from colliding).
+gen_c=()
+workdir="$(mktemp -d)"
+trap 'rm -rf "$workdir"' EXIT
+
+for f in "${fortran_srcs[@]}"; do
+  base="$(basename "$f")"; base="${base%.*}"
+  src="$f"
+  # An uppercase .F is preprocessed Fortran; f2c has no cpp, so run one first.
+  case "$f" in
+    *.F|*.FOR)
+      cpp -traditional-cpp -P "$f" > "$workdir/$base.f"
+      src="$workdir/$base.f" ;;
+  esac
+  # -A: ANSI C with prototypes.  -I: honour INCLUDE statements next to source.
+  f2c -A -I"$(dirname "$f")" -d"$workdir" "$src" >/dev/null
+  [ -s "$workdir/$base.c" ] || { echo "emf77: f2c produced no C for $f" >&2; exit 1; }
+  gen_c+=("$workdir/$base.c")
+done
+
+# f2c renders each Fortran COMMON block as a tentative definition in every file
+# that references it. clang's default -fno-common turns those into clashing
+# strong definitions ("duplicate symbol: dls001_"); -fcommon is NOT an option
+# because wasm-ld has no common-symbol linkage at all ("common symbols are not
+# yet implemented for Wasm"). The duplicates are instead merged at the final
+# link by -Wl,--allow-multiple-definition — every f2c'd file emits the same
+# struct for a given block, so resolving them all to the first is correct.
+# f2c emits K&R-style declarations for its runtime intrinsics; keep clang's
+# modern implicit-declaration / implicit-int errors from rejecting them.
+cmd=(emcc -Wno-implicit-function-declaration -Wno-implicit-int \
+     -I"$F2C_INCLUDE" "${emcc_args[@]}" "${gen_c[@]}")
+[ -n "$out" ] && cmd+=(-o "$out")
+# On a link (no -c) pull in the f2c runtime the translated C calls into.
+[ "$compile_only" -eq 0 ] && cmd+=(-L"$F2C_LIBDIR" -lf2c)
+
+exec "${cmd[@]}"
